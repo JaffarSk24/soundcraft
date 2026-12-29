@@ -84,7 +84,9 @@ pub(crate) const MAX_PORT_CHANNELS: u32 = 64;
 /// Most feature strings read from a descriptor.
 const MAX_FEATURES: usize = 64;
 /// Capacity of the per-block event list (preallocated: `process` never allocates).
-pub(crate) const EVENT_CAP: usize = 1024;
+// A seek can restore 16 channels of CCs, bend, pressure, program and bank state
+// before current-block events arrive. Leave space for that chase and note-offs.
+pub(crate) const EVENT_CAP: usize = 8192;
 /// Largest plugin state we accept from `clap_plugin_state.save` (hostile-input cap).
 pub(crate) const MAX_STATE_BYTES: usize = 64 << 20;
 /// Most editor parameter edits buffered between two UI frames.
@@ -162,5 +164,19 @@ mod tests {
         assert_eq!((e.tempo, e.bar_number, e.tsig_num, e.tsig_denom), (90.0, 1, 3, 4));
         let nan = transport_event(&Transport { quarters: f64::NAN, ..t });
         assert_eq!(nan.song_pos_beats, 0);
+    }
+
+    /// A value the plugin reported while the UI was reading the queue is not lost.
+    #[test]
+    fn a_report_made_while_the_queue_is_read_is_published_later() {
+        let queue = Mutex::new(Vec::with_capacity(4));
+        let mut reported = vec![(7, 0.5)];
+        let reading = queue.lock().unwrap();
+        instance::publish_edits(&mut reported, &queue);
+        drop(reading);
+        reported.push((7, 0.75));
+        instance::publish_edits(&mut reported, &queue);
+        assert_eq!(*queue.lock().unwrap(), [(7, 0.5), (7, 0.75)], "both, in the order reported");
+        assert!(reported.is_empty());
     }
 }

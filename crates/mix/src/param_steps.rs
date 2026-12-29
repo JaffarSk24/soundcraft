@@ -68,7 +68,7 @@ pub(crate) fn run_plugin(
     // While stopped the position stands still, and so do the lanes.
     let stepped = playing && frames > 0 && !super::is_third_party(&ins.plugin) && moves(slot.driving(t), pos, end);
     let (Some(steps), true) = (steps.get_mut(..buf.len()), stepped) else {
-        slot.plugin.process(buf, frames);
+        slot.process(buf, frames);
         return Ran { latency: slot.plugin.latency(), gain_reduction_db: slot.plugin.gain_reduction_db() };
     };
     // The block was lined up with the latency at its start (`note_insert_latency`).
@@ -87,7 +87,7 @@ pub(crate) fn run_plugin(
                 d.copy_from_slice(s);
             }
         }
-        slot.plugin.process(steps, n);
+        slot.process(steps, n);
         gain_reduction_db = gain_reduction_db.max(slot.plugin.gain_reduction_db());
         for (step, c) in steps.iter().zip(buf.iter_mut()) {
             if let (Some(d), Some(s)) = (c.get_mut(done..done + n), step.get(..n)) {

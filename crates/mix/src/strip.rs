@@ -186,6 +186,9 @@ pub(crate) struct PluginSlot {
     /// The pool audio last handed to the plugin with `load_impulse` (effects that play an impulse
     /// response).
     pub(crate) impulse: Option<Arc<SourceAudio>>,
+    /// `process` ran since the last [`Strip::flush_plugins`], which then leaves this slot alone:
+    /// that call answered the plugin's request, and a flush would take it out of processing.
+    processed: bool,
 }
 
 /// What a [`PluginSlot`] keeps in memory next to its plugin. Made on the control thread when it can be, and handed
@@ -225,6 +228,12 @@ impl SlotRoom {
 }
 
 impl PluginSlot {
+    /// Processes a block with the slot's plugin and notes that it did.
+    pub(crate) fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        self.processed = true;
+        self.plugin.process(io, frames);
+    }
+
     /// Forgets that the value `ins` stores for `id` was sent, so that the next block sends it again.
     pub(crate) fn send_again(&mut self, ins: &soundcraft_model::Insert, id: &str) {
         // `applied` is in the map's order. When it is from another map, the next block sends every value anyway.
@@ -260,6 +269,7 @@ impl PluginSlot {
             impulse,
             starting: true,
             restoring: true,
+            processed: false,
         }
     }
 
@@ -798,6 +808,30 @@ impl AheadLine {
 }
 
 impl Strip {
+    /// Lets the instrument and the inserts that asked for it apply their own parameter changes
+    /// (`Plugin::flush`), except those processed since the last call. A failed slot (until a reset
+    /// retries it, #919) is out of the signal path, so it is skipped here too.
+    pub(crate) fn flush_plugins(&mut self) {
+        for slot in self.instrument.iter_mut().chain(self.plugins.iter_mut().flatten()) {
+            // Taken first: the mark is cleared for failed slots too.
+            if !std::mem::take(&mut slot.processed) && !slot.failed {
+                slot.plugin.flush();
+            }
+        }
+    }
+
+    /// Sends the stored parameter values of `t`'s inserts, as automation has them at `pos`, to
+    /// their plugins where they changed since the last send, processed or not.
+    pub(crate) fn apply_insert_params(&mut self, t: &Track, pos: Samples) {
+        for (i, (ins, slot)) in t.mixer.inserts.iter().zip(self.plugins.iter_mut()).enumerate() {
+            if let (Some(ins), Some(slot)) = (ins, slot)
+                && !slot.failed
+            {
+                apply_params(slot, ins, t, i, pos);
+            }
+        }
+    }
+
     /// The track starts playing its frozen audio: its plugins stop here, so they start afresh when
     /// they are used again, the clips' notes held there struck anew.
     pub(crate) fn rest_plugins(&mut self) {
@@ -1354,7 +1388,7 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
             Some(ins) => {
                 run_plugin(inst, ins, t, INSTRUMENT_SLOT, (pos.into(), frames, transport.playing), buf, steps);
             }
-            None => inst.plugin.process(buf, frames),
+            None => inst.process(buf, frames),
         };
         if strip.buf.len() >= 2 {
             run(inst, &mut strip.buf);
@@ -3385,6 +3419,29 @@ mod apply_params_tests {
         apply_params(&mut slot, &ins, tr, 0, 0);
         let got = sets.lock().unwrap().clone();
         assert_eq!(got, pairs(&[("restore a", 0.0), ("restore b", 0.0), ("a", 0.0)]), "sent once, and not again while it stays the same");
+    }
+
+    #[test]
+    fn a_param_dropped_from_the_map_goes_back_to_its_default() {
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let tr = s.track_mut(t).unwrap();
+        let (mut slot, sets) = recorder();
+        // Nothing was sent yet: an empty map leaves the plugin's own state alone.
+        let mut ins = Insert::new("gain");
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        assert!(sets.lock().unwrap().is_empty());
+        ins.params.insert("gain".into(), -6.0);
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        assert_eq!(*sets.lock().unwrap(), vec![("gain".to_string(), -6.0)]);
+        // An Undo to the sparser map restores the default the plugin had before.
+        ins.params.clear();
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        assert_eq!(sets.lock().unwrap().last(), Some(&("gain".to_string(), 0.0)));
+        assert_eq!(sets.lock().unwrap().len(), 2);
+        // And only once.
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        assert_eq!(sets.lock().unwrap().len(), 2);
     }
 
     #[test]

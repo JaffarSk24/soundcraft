@@ -2,7 +2,7 @@
 //! device, what Windows says about its formats, and the exclusive output stream.
 
 use std::sync::atomic::Ordering;
-use std::sync::mpsc::{self, Receiver, channel};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 
 use soundcraft_dsp::Plugin;
@@ -11,6 +11,7 @@ use soundcraft_wasapi_host::{StreamError, WaveFormat, Width};
 
 use crate::callback::{AudioState, Fault};
 use crate::devices::{self, WasapiMode};
+use crate::queue::{Sender, channel};
 use crate::record::InputInfo;
 use crate::{AudioConfig, Cmd, Held, OpenOutput, ReturnedOnDrop, Shared, Tried, load};
 
@@ -54,7 +55,7 @@ pub(crate) fn try_output(host: &cpal::Host, shared: Arc<Shared>, session: &Arc<S
         Err(e) => Err(e),
     };
     match opened {
-        Ok((stream, name, id)) => {
+        Ok((stream, name, audio_system, id)) => {
             let (f, frames, pace) = (stream.format(), stream.buffer_frames(), stream.pace_note());
             let chosen = cfg.buffer_size.map_or("default".to_string(), |n| n.to_string());
             log::info!(
@@ -82,8 +83,11 @@ pub(crate) fn try_output(host: &cpal::Host, shared: Arc<Shared>, session: &Arc<S
                 fault,
                 load,
                 name,
+                audio_system,
                 id,
                 config,
+                // Further output devices are fed by the shared-mode callback only.
+                extras: crate::extra::Extras::default(),
                 // Exclusive mode has no upper limit to report: the minimum and default periods
                 // are logged at the open.
                 buffer_range: None,
@@ -97,6 +101,10 @@ pub(crate) fn try_output(host: &cpal::Host, shared: Arc<Shared>, session: &Arc<S
                     keeps_up: n.keeps_up,
                 }),
                 skipped_passes,
+                #[cfg(feature = "asio")]
+                asio_device: None,
+                #[cfg(feature = "asio")]
+                recovery: None,
             }))
         }
         Err(e) => {
@@ -111,12 +119,13 @@ pub(crate) fn try_output(host: &cpal::Host, shared: Arc<Shared>, session: &Arc<S
 fn open_stream(
     device: &cpal::Device,
     (rate, buffer): (u32, Option<u32>),
-    (rx, gtx, back): (Receiver<Cmd>, std::sync::mpsc::Sender<Vec<Box<dyn Plugin>>>, std::sync::mpsc::Sender<AudioState>),
+    (rx, gtx, back): (Receiver<Cmd>, Sender<Vec<Box<dyn Plugin>>>, mpsc::Sender<AudioState>),
     shared: &Arc<Shared>,
     session: &Arc<Session>,
     fault: &Arc<Fault>,
-) -> Result<(soundcraft_wasapi_host::Stream, String, String), String> {
+) -> Result<(soundcraft_wasapi_host::Stream, String, Option<String>, String), String> {
     let name = devices::device_name(device).unwrap_or_else(|| "Audio device".into());
+    let audio_system = devices::system_of(device);
     let id = devices::device_id(device);
     let endpoint = endpoint_id(device)?;
     let (sh, sess, failed, gone) = (Arc::clone(shared), Arc::clone(session), Arc::clone(fault), Arc::clone(fault));
@@ -124,7 +133,9 @@ fn open_stream(
     // output opens: the callback writes only those, so wider would only take more of the driver.
     let width = Width::Fewest(u16::try_from(soundcraft_mix::main_channels(session)).unwrap_or(2).max(2));
     let make = move |f: &WaveFormat| {
-        let state = ReturnedOnDrop::new(AudioState::new(rx, Arc::clone(&sh), sess, f64::from(f.rate), gtx), back);
+        // A copy: the callback outlives `f`.
+        let rate = f64::from(f.rate);
+        let state = ReturnedOnDrop::new(AudioState::new(rx, Arc::clone(&sh), sess, rate, gtx), back);
         let shared = Arc::clone(&sh);
         let state = Mutex::new(state);
         move |out: &mut [f32], channels: usize| {
@@ -135,7 +146,7 @@ fn open_stream(
             if let Some(st) = guard.state() {
                 crate::callback::guarded_block(&failed, &shared, out, |d| st.fill(d, channels));
             }
-            failed.note_callback(started.elapsed(), out.len() / channels, f64::from(f.rate));
+            failed.note_callback(started.elapsed(), out.len() / channels, rate);
         }
     };
     let on_error = move |e: StreamError| {
@@ -145,5 +156,5 @@ fn open_stream(
     };
     let req = soundcraft_wasapi_host::Request::exclusive(Some(rate), buffer).with_width(width);
     let stream = soundcraft_wasapi_host::open_render(&endpoint, req, make, on_error).map_err(|e| e.to_string())?;
-    Ok((stream, name, id))
+    Ok((stream, name, audio_system, id))
 }
